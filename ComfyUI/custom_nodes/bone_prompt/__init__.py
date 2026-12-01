@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 from pathlib import Path
 
 import torch
@@ -55,7 +56,7 @@ def _align_reference_and_detect_attributes(t_tokens, r_tokens, e_target, e_ref):
     aligned = e_ref.clone()
     aligned_r_ids = list(r_ids[:seq_len])
     if t_len != r_len:
-        # Find the last shared anchor token (e.g. comma) before the length shift
+        # 길이 차이가 발생하기 직전의 마지막 공통 기준 토큰(예: 쉼표)을 찾는다.
         prefix_anchor = 0
         for idx_i in range(min(t_len, r_len)):
             if t_ids[idx_i] == r_ids[idx_i]:
@@ -110,6 +111,22 @@ def _cross_gate(t, binding):
     return gate.reshape(-1, 1, 1)
 
 
+def _reference_mix(t, binding):
+    start = binding["reference_mix_start_sigma"]
+    end = binding["cross_end_sigma"]
+    progress = ((start - t) / (start - end)).clamp(0, 1).reshape(-1, 1, 1)
+    return binding["reference_direct_mix"] + progress * (
+        binding["reference_direct_mix_end"] - binding["reference_direct_mix"])
+
+
+def _pose_lock_gate(t, binding):
+    start = binding["pose_lock_start_sigma"]
+    end = binding["pose_lock_end_sigma"]
+    progress = ((start - t) / max(start - end, 1e-6)).clamp(0, 1)
+    gate = progress * progress * (3 - 2 * progress)
+    return gate.reshape(-1, 1, 1)
+
+
 def apply_bone_context(executor, x, t, c_concat=None, c_crossattn=None, control=None, transformer_options=None, **kwargs):
     layout = kwargs.pop(LAYOUT_KEY, None)
     embeddings = kwargs.pop(EMBEDDING_KEY, None)
@@ -122,6 +139,10 @@ def apply_bone_context(executor, x, t, c_concat=None, c_crossattn=None, control=
                 item["gate"] = ((t <= binding["start_sigma"]) & (t >= binding["end_sigma"])).reshape(-1, 1, 1)
             if "cross_start_sigma" in binding:
                 item["cross_gate"] = _cross_gate(t, binding)
+            if "pose_lock_end_sigma" in binding:
+                item["pose_lock_gate"] = _pose_lock_gate(t, binding)
+            if "reference_direct_mix_end" in binding:
+                item["reference_direct_mix_value"] = _reference_mix(t, binding)
             bindings.append(item)
         transformer_options["bone_prompt"] = {
             "base_tokens": c_crossattn.shape[1],
@@ -129,10 +150,40 @@ def apply_bone_context(executor, x, t, c_concat=None, c_crossattn=None, control=
             "bindings": bindings,
         }
         if layout[0].get("routing_mode") == "graph":
-            transformer_options["bone_prompt"].update(routing_mode="graph", route_cache={})
+            transformer_options["bone_prompt"].update(routing_mode="graph", route_cache={}, live_features={})
         c_crossattn = torch.cat((c_crossattn, embeddings.to(c_crossattn)), dim=1)
     return executor(x, t, c_concat=c_concat, c_crossattn=c_crossattn, control=control,
                     transformer_options=transformer_options, **kwargs)
+
+
+def _unpadded_indices(tokens):
+    ends = []
+    for name in ("l", "g"):
+        if name not in tokens or len(tokens[name]) != 1:
+            raise ValueError("trim_padding requires single-block SDXL tokens.")
+        ids = [token[0] for token in tokens[name][0]]
+        if not all(isinstance(token, int) for token in ids) or 49407 not in ids:
+            raise ValueError("trim_padding requires standard CLIP tokens.")
+        ends.append(ids.index(49407))
+    if ends[0] != ends[1]:
+        raise ValueError("trim_padding requires aligned SDXL end tokens.")
+    return list(range(ends[0] + 1))
+
+
+def _content_token_indices(tokens):
+    ends = []
+    for name in ("l", "g"):
+        if name not in tokens or len(tokens[name]) != 1:
+            raise ValueError("content_focus requires single-block SDXL tokens.")
+        ids = [token[0] for token in tokens[name][0]]
+        if not all(isinstance(token, int) for token in ids) or 49407 not in ids:
+            raise ValueError("content_focus requires standard CLIP tokens.")
+        ends.append(ids.index(49407))
+    if ends[0] != ends[1]:
+        raise ValueError("content_focus requires aligned SDXL end tokens.")
+    if ends[0] <= 1:
+        raise ValueError("content_focus requires at least one content token.")
+    return list(range(1, ends[0]))
 
 
 def encode_bindings(clip, conditioning, bindings):
@@ -146,6 +197,8 @@ def encode_bindings(clip, conditioning, bindings):
             tokens = t_tokens if text_key == "text" else r_tokens
             encoded = clip.encode_from_tokens_scheduled(tokens)
             indices = binding.get("token_indices" if text_key == "text" else "reference_token_indices")
+            if text_key == "text" and binding.get("trim_padding"):
+                indices = _unpadded_indices(tokens)
             if indices is not None:
                 selected = []
                 for embedding, schedule in encoded:
@@ -213,7 +266,7 @@ def encode_bindings(clip, conditioning, bindings):
     result = []
     for base, metadata, chunks, layout in states:
         model_conds = metadata.get("model_conds", {}).copy()
-        # Keep text tensors in normal conditioning, never on the model patcher.
+        # 텍스트 텐서는 모델 패처가 아닌 일반 conditioning 내부에 보관한다.
         model_conds[EMBEDDING_KEY] = comfy.conds.CONDRegular(torch.cat([
             chunk.to(base).expand(base.shape[0], -1, -1) for chunk in chunks
         ], dim=1))
@@ -223,20 +276,141 @@ def encode_bindings(clip, conditioning, bindings):
     return result
 
 
+def _auto_novelty_profile(embedding, base, temperature=4.0):
+    emb_f = embedding[0].float()
+    base_f = base[0].float().to(emb_f.device)
+    emb_n = emb_f / emb_f.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+    base_n = base_f / base_f.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+    max_sim = (emb_n @ base_n.T).max(dim=-1).values
+    novelty = (1.0 - max_sim).clamp(min=0.0, max=1.0)
+    biases = tuple(round(float(v), 4) for v in (temperature * (novelty - novelty.mean())).tolist())
+    novelty_factor = float(novelty.max().item()) if novelty.numel() else 1.0
+    return biases, novelty_factor
+
+
+def _build_shared_ref_tokens(tokens, keep_positions):
+    """BOS + 공유 토큰 + EOS + PAD만으로 구성된 causal-clean 77토큰 SDXL 토큰 딕셔너리를 생성한다."""
+    clean = {}
+    for name, chunks in tokens.items():
+        orig = chunks[0]
+        bos = orig[0]
+        eos_idx = [tok[0] for tok in orig].index(49407)
+        eos = orig[eos_idx]
+        pad = orig[-1]
+        seq = [bos] + [orig[pos] for pos in keep_positions] + [eos]
+        while len(seq) < len(orig):
+            seq.append(pad)
+        clean[name] = [seq[:len(orig)]]
+    return clean
+
+
+_CAUSAL_STOPWORDS = frozenset({
+    "a", "an", "the", "to", "of", "in", "on", "at", "by", "for", "with", "from",
+    "and", "or", "as", "into", "onto", "over", "under", "around", "about", "is", "are",
+    ",", ".", ":", ";", "-",
+})
+
+
+def _group_bpe_words(tokens, content_indices, clip=None):
+    hf_tok = getattr(getattr(getattr(clip, "tokenizer", None), "clip_l", None), "tokenizer", None)
+    if hf_tok is None or not hasattr(hf_tok, "convert_ids_to_tokens") or "l" not in tokens:
+        return [([idx], None) for idx in content_indices]
+    ids = [tok[0] for tok in tokens["l"][0]]
+    groups = []
+    cur_indices = []
+    cur_pieces = []
+    for pos_i, idx in enumerate(content_indices):
+        raw = hf_tok.convert_ids_to_tokens(ids[idx])
+        cur_indices.append(idx)
+        cur_pieces.append(raw or "")
+        if (raw and raw.endswith("</w>")) or pos_i == len(content_indices) - 1:
+            word = "".join(cur_pieces).replace("</w>", "").strip().lower()
+            groups.append((cur_indices, word))
+            cur_indices = []
+            cur_pieces = []
+    return groups
+
+
+def _shared_token_positions(tokens, embedding, base, threshold=0.5, clip=None):
+    content_indices = _content_token_indices(tokens)
+    emb_f = embedding[0, content_indices].float()
+    base_f = base[0].float().to(emb_f.device)
+    emb_n = emb_f / emb_f.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+    base_n = base_f / base_f.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+    max_sim = (emb_n @ base_n.T).max(dim=-1).values
+    sim_by_idx = dict(zip(content_indices, max_sim.tolist()))
+    shared_words = []
+    novel_all = []
+    novel_content = []
+    for word_indices, word in _group_bpe_words(tokens, content_indices, clip=clip):
+        word_sim = sum(sim_by_idx[idx] for idx in word_indices) / len(word_indices)
+        if word_sim >= threshold:
+            shared_words.append((word_indices, word))
+        else:
+            for idx in word_indices:
+                pair = (idx, 1.0 - sim_by_idx[idx])
+                novel_all.append(pair)
+                if word not in _CAUSAL_STOPWORDS:
+                    novel_content.append(pair)
+    # causal-clean 공유 참조 프롬프트 양 끝에 고립된 기능어(전치사/관사 등)를 제거한다.
+    while shared_words and shared_words[0][1] in _CAUSAL_STOPWORDS:
+        shared_words.pop(0)
+    while shared_words and shared_words[-1][1] in _CAUSAL_STOPWORDS:
+        shared_words.pop()
+    shared = tuple(idx for word_indices, _ in shared_words for idx in word_indices)
+    novel_pairs = tuple(novel_content) if novel_content else tuple(novel_all)
+    return shared, novel_pairs
+
+
+def _self_contrast_profile(tokens, embedding, base, threshold=0.5, odds=2.5):
+    content_indices = _content_token_indices(tokens)
+    seq_len = embedding.shape[1]
+    emb_f = embedding[0, content_indices].float()
+    base_f = base[0].float().to(emb_f.device)
+    emb_n = emb_f / emb_f.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+    base_n = base_f / base_f.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+    max_sim = (emb_n @ base_n.T).max(dim=-1).values
+    novel_pairs = [(index, 1.0 - sim) for index, sim in zip(content_indices, max_sim.tolist()) if sim < threshold]
+    if not novel_pairs:
+        return (), ()
+    k_novel = len(novel_pairs)
+    cal_bias = math.log(max(1, seq_len - k_novel) / k_novel) + math.log(odds)
+    mean_nov = sum(nov for _, nov in novel_pairs) / k_novel
+    pos_biases = [0.0] * seq_len
+    for index, nov in novel_pairs:
+        pos_biases[index] = round(cal_bias + 1.5 * (nov - mean_nov), 4)
+    return tuple(index for index, _ in novel_pairs), tuple(pos_biases)
+
+
 def encode_graph_bindings(clip, conditioning, bindings):
     states = [(embedding, metadata.copy(), [], {}) for embedding, metadata in conditioning]
-    contexts = [(binding["text"], tuple(binding["token_indices"]) if "token_indices" in binding else None)
+    contexts = [(binding["text"], tuple(binding["token_indices"]) if "token_indices" in binding else None,
+                 binding.get("trim_padding", False),
+                 binding.get("content_focus", False) or binding.get("auto_contrast", False))
                 for binding in bindings]
     by_identity = {(binding["person"], binding["bone"]): (binding, context)
                    for binding, context in zip(bindings, contexts)}
-    for text, indices in dict.fromkeys(contexts):
-        encoded = clip.encode_from_tokens_scheduled(clip.tokenize(text))
-        if indices is not None:
+    unique_contexts = list(dict.fromkeys(contexts))
+    null_key = ("", None, False, False)
+    if any(binding.get("null_contrast") for binding in bindings) and null_key not in unique_contexts:
+        unique_contexts.append(null_key)
+    context_tokens = {}
+    for text, indices, trim_padding, content_focus in unique_contexts:
+        tokens = clip.tokenize(text)
+        context_tokens[(text, indices, trim_padding, content_focus)] = tokens
+        encoded = clip.encode_from_tokens_scheduled(tokens)
+        if content_focus:
+            selected_indices = _content_token_indices(tokens)
+        elif trim_padding:
+            selected_indices = _unpadded_indices(tokens)
+        else:
+            selected_indices = indices
+        if selected_indices is not None:
             selected = []
             for embedding, schedule in encoded:
-                if max(indices) >= embedding.shape[1]:
+                if max(selected_indices) >= embedding.shape[1]:
                     raise ValueError(f"Graph token index exceeds encoded length {embedding.shape[1]}.")
-                selected.append((embedding[:, list(indices)], schedule))
+                selected.append((embedding[:, list(selected_indices)], schedule))
             encoded = selected
         next_states = []
         for base, metadata, chunks, spans in states:
@@ -254,24 +428,83 @@ def encode_graph_bindings(clip, conditioning, bindings):
                     meta["end_percent"] = end
                 offset = sum(chunk.shape[1] for chunk in chunks)
                 next_states.append((base, meta, chunks + [embedding],
-                                    {**spans, (text, indices): (offset, offset + embedding.shape[1])}))
+                                    {**spans, (text, indices, trim_padding, content_focus): (offset, offset + embedding.shape[1])}))
         states = next_states
     result = []
     for base, metadata, chunks, spans in states:
         layout = []
+        auto_profiles = {}
+        self_contrast_cache = {}
+        causal_ref_spans = {}
+        extra_chunks = []
+        base_chunk_len = sum(chunk.shape[1] for chunk in chunks)
+        full_chunks = torch.cat([
+            chunk.to(base).expand(base.shape[0], -1, -1) for chunk in chunks
+        ], dim=1)
         for binding, context in zip(bindings, contexts):
             item = {key: binding[key] for key in (
-                "person", "bone", "points", "strength", "radius", "joint_falloff", "focus_sigma", "focus_position", "focus_gain", "focus_side", "focus_side_sigma", "route_samples", "joints", "routing_mode",
-                "min_grid_size", "block_types", "start_sigma", "end_sigma", "cross_start_sigma", "cross_end_sigma", "cross_fade", "cross_fade_start_sigma", "self_attention_strength",
+                "person", "bone", "points", "strength", "radius", "route_offset", "route_offset_local", "joint_falloff", "focus_sigma", "focus_position", "focus_gain", "focus_side", "focus_side_sigma", "route_samples", "route_min_weight", "normalize_route_weights", "track_latent_limb", "joints", "routing_mode",
+                "min_grid_size", "block_types", "start_sigma", "end_sigma", "cross_start_sigma", "cross_end_sigma", "cross_fade", "cross_fade_start_sigma", "pose_lock_start_sigma", "pose_lock_end_sigma", "self_attention_strength",
                 "self_attention_scope", "isolate_self_attention", "isolation_min_weight", "person_read_background",
                 "person_bounds",
-                "person_segments", "person_torso", "unbound_person_geometry",
+                "person_segments", "person_torso", "person_chains", "person_head_segments", "unbound_person_geometry", "opposite_segment", "own_chain_segments", "opposite_chain_segments",
                 "overlap_mode",
-                "token_bias", "token_bias_indices",
-                "delta_scale", "delta_gain_limit",
+                "token_bias", "token_bias_indices", "auto_contrast",
+                "self_contrast", "self_contrast_odds", "self_contrast_threshold", "causal_contrast", "causal_novel_bias", "decoder_focus", "anti_bleed",
+                "delta_scale", "delta_gain_limit", "reference_direct_mix", "reference_direct_mix_end", "reference_mix_start_sigma",
                 "reference_attention", "reference_delta_tokens", "reference_delta_normalization", "reference_baseline_tokens",
             ) if key in binding}
             item["start"], item["end"] = spans[context]
+            if binding.get("auto_contrast"):
+                if context not in auto_profiles:
+                    auto_profiles[context] = _auto_novelty_profile(
+                        full_chunks[:, item["start"]:item["end"]], base
+                    )
+                item["auto_token_biases"], item["auto_novelty_factor"] = auto_profiles[context]
+            elif binding.get("self_contrast"):
+                cache_key = (context, binding.get("self_contrast_threshold", 0.5), binding.get("self_contrast_odds", 2.5))
+                if cache_key not in self_contrast_cache:
+                    self_contrast_cache[cache_key] = _self_contrast_profile(
+                        context_tokens[context],
+                        full_chunks[:, item["start"]:item["end"]],
+                        base,
+                        threshold=cache_key[1],
+                        odds=cache_key[2],
+                    )
+                item["self_contrast_indices"], item["self_contrast_pos_biases"] = self_contrast_cache[cache_key]
+            elif binding.get("causal_contrast"):
+                threshold = binding.get("self_contrast_threshold", 0.5)
+                shared, novel_pairs = _shared_token_positions(
+                    context_tokens[context], full_chunks[:, item["start"]:item["end"]], base,
+                    threshold=threshold, clip=clip,
+                )
+                if not novel_pairs:
+                    item["reference_start"], item["reference_end"] = item["start"], item["end"]
+                else:
+                    ref_tokens = _build_shared_ref_tokens(context_tokens[context], shared)
+                    ref_sig = tuple(
+                        (enc, tuple(tok[0] for tok in chunks_e[0]))
+                        for enc, chunks_e in sorted(ref_tokens.items())
+                    )
+                    if ref_sig not in causal_ref_spans:
+                        ref_encoded = clip.encode_from_tokens_scheduled(ref_tokens)
+                        ref_emb = ref_encoded[0][0].to(base).expand(base.shape[0], -1, -1)
+                        ref_offset = base_chunk_len + sum(c.shape[1] for c in extra_chunks)
+                        extra_chunks.append(ref_emb)
+                        causal_ref_spans[ref_sig] = (ref_offset, ref_offset + ref_emb.shape[1])
+                    item["reference_start"], item["reference_end"] = causal_ref_spans[ref_sig]
+                    causal_bias = binding.get("causal_novel_bias", 1.1)
+                    if causal_bias > 0 and "token_bias_indices" not in item:
+                        seq_len = item["end"] - item["start"]
+                        sq = [nov * nov for _, nov in novel_pairs]
+                        mean_sq = max(sum(sq) / len(sq), 1e-6)
+                        biases = [0.0] * seq_len
+                        for (idx, _), nov_sq in zip(novel_pairs, sq):
+                            biases[idx] = round(causal_bias * (nov_sq / mean_sq), 4)
+                        item["auto_token_biases"] = tuple(biases)
+                item["reference_token_bias"] = 0
+                item["reference_token_bias_indices"] = []
+                item["reference_attention"] = "independent"
             if "token_bias_indices" in item and max(item["token_bias_indices"]) >= item["end"] - item["start"]:
                 raise ValueError("Graph token_bias_indices exceed the attended context length after token selection.")
             if "reference_delta_tokens" in item and max(item["reference_delta_tokens"]) >= item["end"] - item["start"]:
@@ -288,11 +521,15 @@ def encode_graph_bindings(clip, conditioning, bindings):
                         and "reference_baseline_tokens" not in item
                         and item["end"] - item["start"] != item["reference_end"] - item["reference_start"]):
                     raise ValueError("Graph target reference_attention requires equal target/reference context lengths.")
+            elif binding.get("null_contrast"):
+                item["reference_start"], item["reference_end"] = spans[null_key]
+                item["reference_token_bias"] = 0
+                item["reference_token_bias_indices"] = []
+                item["reference_attention"] = "independent"
             layout.append(item)
+        all_chunks = torch.cat([full_chunks] + extra_chunks, dim=1) if extra_chunks else full_chunks
         model_conds = metadata.get("model_conds", {}).copy()
-        model_conds[EMBEDDING_KEY] = comfy.conds.CONDRegular(torch.cat([
-            chunk.to(base).expand(base.shape[0], -1, -1) for chunk in chunks
-        ], dim=1))
+        model_conds[EMBEDDING_KEY] = comfy.conds.CONDRegular(all_chunks)
         model_conds[LAYOUT_KEY] = comfy.conds.CONDConstant(layout)
         metadata["model_conds"] = model_conds
         result.append([base, metadata])
@@ -345,20 +582,35 @@ class BonePromptInject:
                 if "token_bias_text" in source:
                     if "token_bias_indices" in source or "token_indices" in source:
                         raise ValueError("token_bias_text cannot be combined with token index selection.")
-                    source["token_bias_indices"] = resolve_bias_phrase(clip, source["text"], source["token_bias_text"])
+                    resolved_bias = resolve_bias_phrase(clip, source["text"], source["token_bias_text"])
+                    if source.get("content_focus", False) or source.get("auto_contrast", False):
+                        resolved_bias = [index - 1 for index in resolved_bias]
+                    source["token_bias_indices"] = resolved_bias
             bindings = prepare_graph_bindings(bindings, config_bindings)
-            if bindings[0]["self_attention_scope"] in ("person", "target_person_read"):
-                attach_person_geometry(bindings, pose, confidence_threshold,
-                                       include_unbound=bindings[0]["self_attention_scope"] == "target_person_read")
-        if any("start_percent" in binding or "end_percent" in binding or "cross_start_percent" in binding for binding in bindings):
+            if (bindings[0]["self_attention_scope"] in ("person", "person_bg", "bilateral_person", "target_person_read", "bone_person")
+                    or any(binding.get("track_latent_limb") or binding.get("anti_bleed") for binding in bindings)):
+                attach_person_geometry(
+                    bindings, pose, confidence_threshold,
+                    include_unbound=(bindings[0]["self_attention_scope"] in ("person_bg", "bilateral_person", "target_person_read", "bone_person")
+                                     or any(binding.get("track_latent_limb") or binding.get("anti_bleed") for binding in bindings)),
+                )
+        if any("start_percent" in binding or "end_percent" in binding or "cross_start_percent" in binding or binding.get("pose_lock_percent", 0) > 0 for binding in bindings):
             sampling = model.get_model_object("model_sampling")
             for binding in bindings:
                 if "start_percent" in binding or "end_percent" in binding:
                     binding["start_sigma"] = sampling.percent_to_sigma(binding.get("start_percent", 0.0))
                     binding["end_sigma"] = sampling.percent_to_sigma(binding.get("end_percent", 1.0))
+                if binding.get("pose_lock_percent", 0) > 0:
+                    binding["pose_lock_start_sigma"] = float(sampling.sigma_max)
+                    binding["pose_lock_end_sigma"] = float(sampling.percent_to_sigma(binding["pose_lock_percent"]))
                 if "cross_start_percent" in binding:
                     binding["cross_start_sigma"] = sampling.percent_to_sigma(binding["cross_start_percent"])
                     binding["cross_end_sigma"] = sampling.percent_to_sigma(binding["cross_end_percent"])
+                    if "reference_direct_mix_end" in binding:
+                        binding["reference_mix_start_sigma"] = (float(sampling.sigma_max)
+                            if binding["cross_start_percent"] == 0 else binding["cross_start_sigma"])
+                        if binding["reference_mix_start_sigma"] <= binding["cross_end_sigma"]:
+                            raise ValueError("Graph reference mix requires a nonzero sigma window.")
                     if binding["cross_start_percent"] == 0 and binding.get("cross_fade", 0) > 0:
                         binding["cross_fade_start_sigma"] = float(sampling.sigma_max)
         positive = encode_graph_bindings(clip, positive, bindings) if graph else encode_bindings(clip, positive, bindings)

@@ -27,6 +27,55 @@ core = package.core
 
 
 class BoneGraphTests(unittest.TestCase):
+    def test_local_route_offset_follows_bone_direction(self):
+        for points, offset in ((((0.2, 0.3), (0.5, 0.3)), (0.025, 0.05)),
+                               (((0.3, 0.2), (0.3, 0.5)), (-0.05, 0.025))):
+            binding = {**self.bindings()[0], "points": points, "radius": 0.05,
+                       "overlap_mode": "nearest", "route_samples": 4}
+            local = graph.build_routes([{**binding, "route_offset_local": (0.5, 1)}], 32, 32)
+            absolute = graph.build_routes([{**binding, "route_offset": offset}], 32, 32)
+            self.assertEqual(local, absolute)
+        with self.assertRaisesRegex(ValueError, "nonzero bone length"):
+            graph.build_routes([{**binding, "points": ((0.3, 0.3), (0.3, 0.3)),
+                                 "route_offset_local": (1, 0)}], 32, 32)
+        for source in ({"route_offset_local": [0, 3]},
+                       {"route_offset_local": [0, 0], "route_offset": [0, 0]}):
+            with self.subTest(source=source), self.assertRaisesRegex(ValueError, "route_offset_local"):
+                graph.prepare_graph_bindings(self.bindings(), [source, {}, {}])
+
+    def test_route_offset_shifts_coverage_without_mutating_pose(self):
+        for samples in (1, 4):
+            binding = self.bindings()[0]
+            binding.update(route_samples=samples, overlap_mode="nearest")
+            points = binding["points"]
+            original = graph.build_routes([binding], 32, 32)["spatial"][0]
+            shifted = graph.build_routes([{**binding, "route_offset": (0, 1 / 32)}], 32, 32)["spatial"][0]
+            self.assertEqual(shifted[0], tuple(index + 32 for index in original[0]))
+            torch.testing.assert_close(torch.tensor(shifted[1]), torch.tensor(original[1]))
+            self.assertEqual(binding["points"], points)
+        for value in ([0], [0, 0, 0], [True, 0], [0, float("nan")], [0.2, 0]):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "route_offset"):
+                graph.prepare_graph_bindings(self.bindings(), [{"route_offset": value}, {}, {}])
+
+    def test_route_min_weight_preserves_ownership_and_default(self):
+        for samples in (1, 4):
+            bindings = self.bindings()
+            for binding in bindings:
+                binding.update(overlap_mode="nearest", route_samples=samples)
+            original = graph.build_routes(bindings, 16, 16)
+            bindings[0]["route_min_weight"] = 0.9
+            adjusted = graph.build_routes(bindings, 16, 16)
+            self.assertEqual(original["owned"], adjusted["owned"])
+            self.assertEqual(original["background"], adjusted["background"])
+            self.assertEqual(original["spatial"][0][0], adjusted["spatial"][0][0])
+            self.assertEqual(adjusted["spatial"][1:], original["spatial"][1:])
+            for before, after in zip(original["spatial"][0][1], adjusted["spatial"][0][1]):
+                self.assertEqual(after, max(before, 0.9) if before > 0 else 0)
+
+        for value in (-0.1, 1.1, float("nan"), "0.5"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "route_min_weight"):
+                graph.prepare_graph_bindings(self.bindings(), [{"route_min_weight": value}, {}, {}])
+
     def test_bias_phrase_resolves_only_unambiguous_aligned_tokens(self):
         class Clip:
             def __init__(self, full, part):
@@ -619,6 +668,62 @@ class BoneGraphTests(unittest.TestCase):
         torch.testing.assert_close(actual, expected)
         self.assertTrue(torch.isfinite(actual).all())
         self.assertLessEqual((actual - 2).abs().max().item(), 0.2 * 2 * 0.8)
+
+    def test_reference_direct_mix_interpolates_contrast_and_direct_attention(self):
+        q, k, v, options = self.case()
+        bindings = options["bone_prompt"]["bindings"]
+        for binding in bindings:
+            binding.update(reference_start=2, reference_end=3, reference_token_bias=0,
+                           reference_token_bias_indices=[], delta_scale=0.2)
+        contrast = graph.graph_cross_attention(q, k, v, options, attention)
+        for binding in bindings:
+            binding["reference_direct_mix"] = 1.0
+        direct_with_reference = graph.graph_cross_attention(q, k, v, options, attention)
+        for binding in bindings:
+            binding["reference_direct_mix"] = 0.5
+        mixed = graph.graph_cross_attention(q, k, v, options, attention)
+        torch.testing.assert_close(mixed, (contrast + direct_with_reference) / 2)
+        for binding in bindings:
+            binding["reference_direct_mix_value"] = torch.tensor([0.2, 0.8]).reshape(2, 1, 1)
+        batch_mixed = graph.graph_cross_attention(q, k, v, options, attention)
+        fraction = torch.tensor([0.2, 0.8]).reshape(2, 1, 1)
+        torch.testing.assert_close(batch_mixed, contrast * (1 - fraction) + direct_with_reference * fraction)
+        for binding in bindings:
+            binding.pop("reference_start")
+        direct = graph.graph_cross_attention(q, k, v, options, attention)
+        torch.testing.assert_close(direct, direct_with_reference)
+        for config in ({"reference_direct_mix": 0.5},
+                       {"reference_binding": [0, "right_forearm"], "reference_direct_mix": 1.1}):
+            with self.subTest(config=config), self.assertRaisesRegex(ValueError, "reference_direct_mix"):
+                graph.prepare_graph_bindings(self.bindings(), [config, {}, {}])
+
+    def test_reference_direct_mix_supports_target_reference(self):
+        q, k, v, options = self.case()
+        bindings = options["bone_prompt"]["bindings"]
+        for binding in bindings:
+            binding.update(reference_start=2, reference_end=3, reference_attention="target",
+                           reference_delta_tokens=[0], reference_delta_normalization="selected", delta_scale=0.2)
+        contrast = graph.graph_cross_attention(q, k, v, options, attention)
+        for binding in bindings:
+            binding["reference_direct_mix"] = 1.0
+        direct_with_reference = graph.graph_cross_attention(q, k, v, options, attention)
+        for binding in bindings:
+            binding["reference_direct_mix"] = 0.5
+        mixed = graph.graph_cross_attention(q, k, v, options, attention)
+        torch.testing.assert_close(mixed, (contrast + direct_with_reference) / 2)
+        for binding in bindings:
+            binding.pop("reference_start")
+            binding.pop("reference_attention")
+        direct = graph.graph_cross_attention(q, k, v, options, attention)
+        torch.testing.assert_close(direct, direct_with_reference)
+
+    def test_reference_mix_schedule_requires_reference_and_window(self):
+        for config in ({"reference_direct_mix_end": 0.2},
+                       {"reference_binding": [0, "right_forearm"], "reference_direct_mix_end": 0.2},
+                       {"reference_binding": [0, "right_forearm"], "reference_direct_mix_end": 2,
+                        "cross_start_percent": 0, "cross_end_percent": 1}):
+            with self.subTest(config=config), self.assertRaisesRegex(ValueError, "reference_direct_mix_end"):
+                graph.prepare_graph_bindings(self.bindings(), [config, {}, {}])
 
     def test_reference_contrast_zero_difference_zero_scale_and_zero_scene_are_finite(self):
         for mode in ("same", "zero_scale", "zero_scene"):

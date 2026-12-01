@@ -157,6 +157,12 @@ def resolve_bindings(pose, bindings, samples_per_bone, confidence_threshold):
                 if key == "reference_token_indices" and "reference_text" not in binding:
                     raise ValueError("reference_token_indices requires reference_text.")
                 resolved[-1][key] = indices.copy()
+        if "trim_padding" in binding:
+            if type(binding["trim_padding"]) is not bool:
+                raise ValueError("Each bone trim_padding must be a boolean.")
+            if binding["trim_padding"] and "token_indices" in binding:
+                raise ValueError("trim_padding cannot be combined with token_indices.")
+            resolved[-1]["trim_padding"] = binding["trim_padding"]
         for key in ("min_grid_size", "start_percent", "end_percent", "competition_strength", "opposite_strength", "attribute_strength"):
             if key in binding:
                 value = binding[key]

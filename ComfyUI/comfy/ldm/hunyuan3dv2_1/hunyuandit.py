@@ -314,7 +314,7 @@ class CrossAttention(nn.Module):
         self.k_norm = norm_layer(self.head_dim, elementwise_affine=True, eps = eps, device = device, dtype = dtype) if qk_norm else nn.Identity()
         self.out_proj = operations.Linear(qdim, qdim, bias=True, device = device, dtype = dtype)
 
-    def forward(self, x, y):
+    def forward(self, x, y, transformer_options=None):
 
         b, s1, _ = x.shape
         _, s2, _ = y.shape
@@ -344,6 +344,7 @@ class CrossAttention(nn.Module):
             v,
             heads=self.num_heads,
             low_precision_attention=False,
+            transformer_options=transformer_options,
         )
 
         out = self.out_proj(x)
@@ -388,7 +389,7 @@ class Attention(nn.Module):
         self.k_norm = norm_layer(self.head_dim, elementwise_affine=True, eps = eps, device = device, dtype = dtype) if qk_norm else nn.Identity()
         self.out_proj = operations.Linear(dim, dim, device = device, dtype = dtype)
 
-    def forward(self, x):
+    def forward(self, x, transformer_options=None):
         B, N, _ = x.shape
 
         query = self.to_q(x)
@@ -414,6 +415,7 @@ class Attention(nn.Module):
             value,
             heads=self.num_heads,
             low_precision_attention=False,
+            transformer_options=transformer_options,
         )
 
         x = self.out_proj(x)
@@ -488,7 +490,7 @@ class HunYuanDiTBlock(nn.Module):
         else:
             self.mlp = MLP(width=hidden_size, operations=operations, device = device, dtype = dtype)
 
-    def forward(self, hidden_states, conditioning=None, text_states=None, skip_tensor=None):
+    def forward(self, hidden_states, conditioning=None, text_states=None, skip_tensor=None, transformer_options=None):
 
         if self.skip_linear is not None:
             combined = torch.cat([skip_tensor, hidden_states], dim=-1)
@@ -500,11 +502,11 @@ class HunYuanDiTBlock(nn.Module):
             modulation_shift = self.default_modulation(conditioning).unsqueeze(dim=1)
             hidden_states = hidden_states + modulation_shift
 
-        self_attn_out = self.attn1(self.norm1(hidden_states))
+        self_attn_out = self.attn1(self.norm1(hidden_states), transformer_options=transformer_options)
         hidden_states = hidden_states + self_attn_out
 
         # cross attention
-        hidden_states = hidden_states + self.attn2(self.norm2(hidden_states), text_states)
+        hidden_states = hidden_states + self.attn2(self.norm2(hidden_states), text_states, transformer_options=transformer_options)
 
         # MLP Layer
         mlp_input = self.norm3(hidden_states)
@@ -630,7 +632,9 @@ class HunYuanDiTPlain(nn.Module):
                 args["x"],
                 args["t"],
                 args["cond"],
-                skip_tensor=args.get("skip"),)
+                skip_tensor=args.get("skip"),
+                transformer_options=transformer_options,
+            )
 
         skip_stack = []
         patches_replace = transformer_options.get("patches_replace", {})
@@ -653,7 +657,7 @@ class HunYuanDiTPlain(nn.Module):
                     {"original_block": block_wrap},
                 )
             else:
-                combined = block(combined, time_embedded, main_condition, skip_tensor=skip_input)
+                combined = block(combined, time_embedded, main_condition, skip_tensor=skip_input, transformer_options=transformer_options)
 
             if idx < self.depth // 2:
                 skip_stack.append(combined)

@@ -413,6 +413,10 @@ full_start = bone_prompt._cross_gate(torch.tensor([10.0, 9.0, 8.0, 2.0]),
                                     {"cross_start_sigma": 999999999.9, "cross_end_sigma": 2.0,
                                      "cross_fade_start_sigma": 10.0, "cross_fade": 0.25})
 torch.testing.assert_close(full_start.flatten(), torch.tensor([0.0, 0.5, 1.0, 0.0]))
+scheduled_mix = bone_prompt._reference_mix(torch.tensor([10.0, 8.0, 5.0, 2.0, 1.0]),
+    {"reference_mix_start_sigma": 8.0, "cross_end_sigma": 2.0,
+     "reference_direct_mix": 0.8, "reference_direct_mix_end": 0.2})
+torch.testing.assert_close(scheduled_mix.flatten(), torch.tensor([0.8, 0.8, 0.5, 0.2, 0.2]))
 
 torch.manual_seed(7)
 layer = BasicTransformerBlock(8, 2, 4, context_dim=2048, operations=torch.nn)
@@ -551,6 +555,16 @@ with TemporaryDirectory() as directory, patch.object(bone_prompt.folder_paths, "
             values = torch.arange(5, dtype=torch.float32).reshape(1, 5, 1).expand(1, 5, 2048) + offset
             return [[values, {}]]
 
+    class PaddedClip(TokenClip):
+        def tokenize(self, text):
+            return {name: [[(token, 1.0) for token in (49406, 10, 11, 49407, 49407)]]
+                    for name in ("l", "g")}
+
+    trimmed = bone_prompt.encode_bindings(PaddedClip(), [[scene, metadata]],
+        [{**binding, "trim_padding": True}])
+    trimmed_conds = trimmed[0][1]["model_conds"]
+    assert trimmed_conds[bone_prompt.EMBEDDING_KEY].cond.shape[1] == 4
+
     routed_bindings = [{"person": 0, "bone": "right_forearm", "text": "red", "reference_text": "neutral",
                         "token_indices": [3, 1], "reference_token_indices": [2], "strength": 1,
                         "opposite_strength": 0.5, "competition_strength": 1,
@@ -601,6 +615,12 @@ with TemporaryDirectory() as directory, patch.object(bone_prompt.folder_paths, "
     graph_config = [{"person": person, "bone": bone_name, "text": "red" if index % 2 else "blue",
                      "routing_mode": "graph", "strength": 0.8, "radius": 0.02, "overlap_mode": "nearest"}
                     for person in range(2) for index, bone_name in enumerate(body_bones)]
+    trim_config = [{**item, "trim_padding": index == 0} for index, item in enumerate(graph_config)]
+    _, trim_positive = bone_prompt.BonePromptInject().inject(
+        patcher, PaddedClip(), [[scene, metadata]], "pose.json", json.dumps(trim_config), 8, 0.1)
+    trim_layout = trim_positive[0][1]["model_conds"][bone_prompt.LAYOUT_KEY].cond
+    assert trim_layout[0]["end"] - trim_layout[0]["start"] == 4
+    assert trim_layout[2]["end"] - trim_layout[2]["start"] == 5
     graph_patched, graph_positive = bone_prompt.BonePromptInject().inject(
         patcher, graph_clip, [[scene, metadata]], "pose.json", json.dumps(graph_config), 8, 0.1)
     assert graph_clip.calls == ["blue", "red"]
